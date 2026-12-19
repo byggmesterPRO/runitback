@@ -58,6 +58,7 @@ impl Controller {
 struct Live {
     proc: Process,
     pumps: Vec<Pump>,
+    started: Instant,
 }
 
 impl Live {
@@ -122,6 +123,9 @@ struct Ctl {
     /// Replay was stopped for a recording ("Suspend replay while recording")
     /// and comes back when it ends; whether it had been started by hand.
     suspended: Option<bool>,
+    /// Desktop Duplication failed right after starting (a game holding the
+    /// screen in true exclusive fullscreen): Windows Graphics Capture until then.
+    no_duplication_until: Option<Instant>,
     last_auto_check: Instant,
 }
 
@@ -136,7 +140,7 @@ fn run(rx: Receiver<Request>, cfg: Arc<RwLock<Config>>, status: Arc<Mutex<Status
     };
     let enc = ffmpeg.as_deref().map(ffmpeg::probe).unwrap_or_default();
     status.lock().encoders = Some(enc.clone());
-    let mut c = Ctl { ffmpeg, enc, cfg, status, notify, replay: None, recording: None, stream: None, suspended: None, last_auto_check: Instant::now() };
+    let mut c = Ctl { ffmpeg, enc, cfg, status, notify, replay: None, recording: None, stream: None, suspended: None, no_duplication_until: None, last_auto_check: Instant::now() };
     // "Turn on replay when this program starts".
     if c.cfg.read().replay.turn_on_replay_automatically_mode == "turn_on_at_system_startup" && c.power_allows() {
         let r = c.start_replay(false, None);
@@ -273,6 +277,7 @@ impl Ctl {
         if mode == "low" || (mode == "auto" && enc.name == "libx264") {
             low_end(&mut opts);
         }
+        let target = self.duplication(target, &opts, &enc);
         Ok(Plan { opts, exclude_metadata: self.cfg.read().main.exclude_metadata, enc, target, monitor })
     }
 
@@ -281,7 +286,7 @@ impl Ctl {
         let (tracks, pumps) = audio_tracks(&plan.opts);
         let args = ffmpeg::args(&plan.opts, plan.exclude_metadata, &plan.enc, plan.target, &tracks, &out);
         match Process::spawn(self.ffmpeg.as_ref().unwrap(), &args, cwd, stdout) {
-            Ok(proc) => Ok(Live { proc, pumps }),
+            Ok(proc) => Ok(Live { proc, pumps, started: Instant::now() }),
             Err(e) => {
                 pumps.into_iter().for_each(Pump::stop);
                 Err(format!("{e:#}"))
@@ -311,18 +316,7 @@ impl Ctl {
             (live, Buffer::Disk { dir, wrap })
         } else {
             let ring = Arc::new(Mutex::new(TsRing::new(seconds)));
-            let feed = ring.clone();
-            let reader: Box<dyn FnOnce(std::process::ChildStdout) + Send> = Box::new(move |mut out| {
-                use std::io::Read;
-                let mut buf = vec![0u8; 188 * 512];
-                while let Ok(n) = out.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    feed.lock().feed(&buf[..n], Instant::now());
-                }
-            });
-            let live = self.launch(&plan, Output::Pipe { container }, None, Some(reader))?;
+            let live = self.launch_into_ring(&plan, container, ring.clone(), 0.0)?;
             (live, Buffer::Ram(ring))
         };
         self.tell(Notice::ReplayOn, plan.monitor);
@@ -571,11 +565,25 @@ impl Ctl {
         };
         let out = paths::reserve_for(&dir, "Screenshot", naming.name.as_deref(), ext).map_err(|e| format!("Failed to take a screenshot: {e}"))?;
         let size = cfg.change_image_resolution.then_some((cfg.image_width, cfg.image_height));
-        let args = ffmpeg::screenshot_args(target, cfg.record_cursor, size, &cfg.image_quality, &out);
+        // Windows 10: Desktop Duplication (no yellow frame); Windows
+        // Graphics Capture if that can't (a game in exclusive fullscreen).
+        let dup = match target {
+            Target::Monitor(m) if win::prefer_duplication() => win::dxgi_output(m).map(|(adapter, output)| Target::Duplication { adapter, output, monitor: m }),
+            _ => None,
+        };
+        let first = ffmpeg::screenshot_args(dup.unwrap_or(target), cfg.record_cursor, size, &cfg.image_quality, &out);
+        let fallback = dup.map(|_| ffmpeg::screenshot_args(target, cfg.record_cursor, size, &cfg.image_quality, &out));
         let tell = self.teller();
         std::thread::spawn(move || {
-            let a: Vec<&str> = args.iter().map(String::as_str).skip(4).collect(); // run() adds the first four
-            match ffmpeg::run(&ff, &a, None) {
+            let run = |args: &[String]| {
+                let a: Vec<&str> = args.iter().map(String::as_str).skip(4).collect(); // run() adds the first four
+                ffmpeg::run(&ff, &a, None)
+            };
+            let result = match (run(&first), &fallback) {
+                (Err(_), Some(f)) => run(f),
+                (r, _) => r,
+            };
+            match result {
                 Ok(()) => {
                     after_save(&out, cfg.save_screenshot_to_clipboard, &cfg.custom_script);
                     tell(Notice::ScreenshotSaved(ffmpeg::thumbnail(&ff, &out)), monitor);
@@ -624,6 +632,9 @@ impl Ctl {
     /// ffmpeg ending by itself means the capture failed (GPU reset, the
     /// window closed, disk full, a stream dropped): say why and clean up.
     fn check_crashed(&mut self) {
+        if self.recover_duplication() {
+            return;
+        }
         if let Some(r) = self.replay.as_mut()
             && r.live.proc.exited().is_some()
         {
@@ -802,6 +813,139 @@ fn finish_parts(ffmpeg: &Path, parts: &[PathBuf], out: &Path, audio_codec: &str)
 
 /// The ring segments to save for the last `seconds`, oldest first: the
 /// finished ones from ffmpeg's segment list plus the one being written.
+impl Ctl {
+    /// A monitor capture through Desktop Duplication on Windows 10, where
+    /// Windows Graphics Capture frames the screen in yellow and lags the
+    /// mouse. Only when Duplication's GPU (the monitor's) can feed the
+    /// encoder: the CPU one, or a GPU encoder on that same GPU that needn't
+    /// scale. Not for HDR.
+    fn duplication(&self, target: Target, opts: &RecordOptions, enc: &Encoder) -> Target {
+        let Target::Monitor(monitor) = target else { return target };
+        let hdr = opts.video_codec.contains("10bit") || opts.video_codec.ends_with("_hdr");
+        if hdr || !win::prefer_duplication() || self.no_duplication_until.is_some_and(|t| Instant::now() < t) {
+            return target;
+        }
+        match win::dxgi_output(monitor) {
+            Some((adapter, output)) if enc.name == "libx264" || (enc.adapter == adapter && !opts.change_video_resolution) => Target::Duplication { adapter, output, monitor },
+            _ => target,
+        }
+    }
+
+    /// Desktop Duplication stops when a game takes the screen in exclusive
+    /// fullscreen (DXGI_ERROR_ACCESS_LOST), and ffmpeg ends. Start the
+    /// capture again without stopping what the user is doing; if it died
+    /// right after starting, use Windows Graphics Capture for a while.
+    fn recover_duplication(&mut self) -> bool {
+        let lost = |live: &mut Live, plan: &Plan| matches!(plan.target, Target::Duplication { .. }) && live.proc.exited().is_some();
+        let quick = |live: &Live| live.started.elapsed() < Duration::from_secs(5);
+        let mut any = false;
+        let mut back_off = false;
+
+        if let Some(rec) = self.recording.as_mut()
+            && let Some(live) = rec.live.as_mut()
+            && lost(live, &rec.plan)
+        {
+            back_off |= quick(live);
+            any = true;
+        }
+        if let Some(r) = self.replay.as_mut()
+            && lost(&mut r.live, &r.plan)
+        {
+            back_off |= quick(&r.live);
+            any = true;
+        }
+        if let Some((live, plan)) = self.stream.as_mut()
+            && lost(live, plan)
+        {
+            back_off |= quick(live);
+            any = true;
+        }
+        if !any {
+            return false;
+        }
+        if back_off {
+            self.no_duplication_until = Some(Instant::now() + Duration::from_secs(300));
+        }
+        tracing::info!("desktop duplication lost the screen; restarting capture{}", if back_off { " with Windows Graphics Capture" } else { "" });
+
+        // A recording: the next part (they're joined when it stops).
+        if let Some(mut rec) = self.recording.take() {
+            if rec.live.as_mut().is_some_and(|l| l.proc.exited().is_some()) {
+                rec.live.take();
+                rec.plan.target = self.duplication(Target::Monitor(rec.plan.monitor), &rec.plan.opts, &rec.plan.enc);
+                if let Err(e) = self.record_part(&mut rec) {
+                    self.recording = Some(rec);
+                    self.stop_recording(Some(e));
+                    return true;
+                }
+            }
+            self.recording = Some(rec);
+        }
+        // The replay buffer: the same buffer and timeline (in memory), or
+        // a fresh one (on disk).
+        if let Some(mut r) = self.replay.take() {
+            if r.live.proc.exited().is_some() {
+                r.plan.target = self.duplication(Target::Monitor(r.plan.monitor), &r.plan.opts, &r.plan.enc);
+                let container = container(&r.plan.opts, &self.cfg.read().replay.container);
+                match &r.buffer {
+                    Buffer::Ram(ring) => {
+                        ring.lock().resync();
+                        match self.launch_into_ring(&r.plan, container, ring.clone(), r.started.elapsed().as_secs_f64()) {
+                            Ok(live) => r.live = live,
+                            Err(e) => {
+                                self.replay = Some(r);
+                                let monitor = self.replay.as_ref().unwrap().plan.monitor;
+                                self.stop_replay(false);
+                                (self.notify)(Notice::Error(format!("Replay stopped because of an error. Verify if settings are correct ({e})")), monitor);
+                                return true;
+                            }
+                        }
+                    }
+                    Buffer::Disk { .. } => {
+                        let (manual, game) = (r.manual, r.game);
+                        self.replay = Some(r);
+                        self.stop_replay(false);
+                        let res = self.start_replay_quiet(manual, game);
+                        self.report(res);
+                        return true;
+                    }
+                }
+            }
+            self.replay = Some(r);
+        }
+        // A stream: reconnect.
+        if self.stream.as_mut().is_some_and(|(l, _)| l.proc.exited().is_some()) {
+            let (_, mut plan) = self.stream.take().unwrap();
+            self.status.lock().streaming = None;
+            let cfg = self.cfg.read().streaming.clone();
+            plan.target = self.duplication(Target::Monitor(plan.monitor), &plan.opts, &plan.enc);
+            match stream_target(&cfg).and_then(|(url, format, extra)| self.launch(&plan, Output::Stream { url, format, extra }, None, None)) {
+                Ok(live) => {
+                    self.status.lock().streaming = Some(Running::new());
+                    self.stream = Some((live, plan));
+                }
+                Err(e) => (self.notify)(Notice::Error(format!("Streaming stopped because of an error. Verify if settings are correct ({e})")), plan.monitor),
+            }
+        }
+        true
+    }
+
+    /// ffmpeg writing MPEG-TS into the in-memory replay buffer.
+    fn launch_into_ring(&self, plan: &Plan, container: String, ring: Arc<Mutex<TsRing>>, offset: f64) -> Result<Live, String> {
+        let reader: Box<dyn FnOnce(std::process::ChildStdout) + Send> = Box::new(move |mut out| {
+            use std::io::Read;
+            let mut buf = vec![0u8; 188 * 512];
+            while let Ok(n) = out.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                ring.lock().feed(&buf[..n], Instant::now());
+            }
+        });
+        self.launch(plan, Output::Pipe { container, offset }, None, Some(reader))
+    }
+}
+
 /// "Low-end PC": at most 720p (scaled on the GPU, before the CPU sees a
 /// pixel) and 30 fps. About a fifth of the CPU of 1080p60 when encoding on
 /// the CPU.

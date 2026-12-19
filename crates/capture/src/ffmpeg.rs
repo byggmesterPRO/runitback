@@ -142,11 +142,16 @@ pub fn probe(ffmpeg: &Path) -> Encoders {
     e
 }
 
-/// What to capture: a monitor or a window, by handle (gfxcapture takes both).
+/// What to capture: a monitor or a window, by handle (gfxcapture takes both),
+/// or a monitor through Desktop Duplication (`ddagrab`): output `output` of
+/// adapter `adapter`, the GPU driving it. Duplication is what Windows 10
+/// gets, where Windows Graphics Capture draws a yellow frame round the
+/// screen and, capturing the pointer, makes the mouse lag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     Monitor(isize),
     Window(isize),
+    Duplication { adapter: u32, output: u32, monitor: isize },
 }
 
 /// What the process writes.
@@ -161,7 +166,9 @@ pub enum Output {
     /// `extra`: muxer options before the URL (WHIP's `-authorization`).
     Stream { url: String, format: String, extra: Vec<String> },
     /// MPEG-TS on stdout, for the RAM replay buffer; `container` as in `File`.
-    Pipe { container: String },
+    /// `offset`: seconds added to every timestamp, so a capture restarted
+    /// into the same buffer carries on its timeline.
+    Pipe { container: String, offset: f64 },
 }
 
 /// One audio track: the pipe inputs mixed into it, and its title.
@@ -201,7 +208,7 @@ pub fn audio_encoder(codec: &str, ext: &str) -> &'static str {
 /// ffmpeg pauses any stream more than 100 ms ahead of the others, and a
 /// paused gfxcapture drops frames (the audio arrives in bursts, often late):
 /// inside ffmpeg the video must stay behind, as it was before this sync.
-const VIDEO_CLOCK: &str = "setpts='PTS+if(eq(N,0),st(0,(RTCTIME-RTCSTART)/(TB*1000000)-0.3/TB),ld(0))'";
+const VIDEO_CLOCK: &str = "setpts='PTS+if(eq(N,0),st(0,(RTCTIME-RTCSTART)/(TB*1000000)-PTS-0.3/TB),ld(0))'";
 const VIDEO_UNLEAD: &str = "setts=ts=TS+0.3/TB";
 /// Audio time = wall time its first block arrived (less that block's length,
 /// as it arrives once full) + samples since. Wall-clock stamps on every
@@ -215,9 +222,14 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
     let codec = cfg.video_codec.as_str();
     let ten_bit = codec.contains("10bit") || codec.ends_with("_hdr");
     let hw = enc.name != "libx264";
-    if hw {
-        // The capture device must be the encoder's GPU (hybrid laptops).
-        a.extend(["-init_hw_device".into(), format!("d3d11va=g:{}", enc.adapter), "-filter_hw_device".into(), "g".into()]);
+    // The capture device must be the encoder's GPU (hybrid laptops); for
+    // Duplication, the GPU driving the monitor (the encoder's, or the CPU).
+    let device = match target {
+        Target::Duplication { adapter, .. } => Some(adapter),
+        _ => hw.then_some(enc.adapter),
+    };
+    if let Some(d) = device {
+        a.extend(["-init_hw_device".into(), format!("d3d11va=g:{d}"), "-filter_hw_device".into(), "g".into()]);
     }
     // A/V sync: the audio pipes open (and start capturing) ~0.3 s before
     // gfxcapture's first frame, and each stream counts from its own start.
@@ -232,7 +244,7 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
     }
 
     let src = match target {
-        Target::Monitor(h) => format!("hmonitor={h}"),
+        Target::Monitor(h) | Target::Duplication { monitor: h, .. } => format!("hmonitor={h}"),
         Target::Window(h) => format!("hwnd={h}"),
     };
     let size = if cfg.change_video_resolution {
@@ -241,12 +253,20 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
         ":width=-2:height=-2".into() // round odd window sizes down to even
     };
     let fmt = if codec.ends_with("_hdr") { ":output_fmt=10bit" } else { "" };
-    let mut graph = format!(
-        "gfxcapture={src}:max_framerate={}:capture_cursor={}{size}{fmt},{VIDEO_CLOCK}{}[v]",
-        cfg.fps,
-        cfg.record_cursor as u8,
-        video_tail(&enc.name, ten_bit && !codec.ends_with("_hdr"))
-    );
+    let tail = video_tail(&enc.name, ten_bit && !codec.ends_with("_hdr"));
+    let mut graph = match target {
+        // Duplication draws the pointer into the frame itself, and can't
+        // scale: the CPU encoder's frames are scaled on their way to it.
+        Target::Duplication { output, .. } => {
+            let scale = if cfg.change_video_resolution && !hw {
+                format!(",scale=w={}:h={}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear", cfg.video_width & !1, cfg.video_height & !1)
+            } else {
+                String::new()
+            };
+            format!("ddagrab=output_idx={output}:framerate={}:draw_mouse={},{VIDEO_CLOCK}{tail}{scale}[v]", cfg.fps.max(1), cfg.record_cursor as u8)
+        }
+        _ => format!("gfxcapture={src}:max_framerate={}:capture_cursor={}{size}{fmt},{VIDEO_CLOCK}{tail}[v]", cfg.fps, cfg.record_cursor as u8),
+    };
     let mut input = 0;
     for (i, t) in tracks.iter().enumerate() {
         let ins: String = (input..input + t.pipes.len()).map(|n| format!("[{n}:a]{AUDIO_CLOCK}[c{n}];")).collect();
@@ -334,7 +354,7 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
         let ext = match out {
             Output::File { container, .. } => container.clone(),
             Output::Stream { format, .. } => format.clone(),
-            Output::Ring { container, .. } | Output::Pipe { container } => container.clone(),
+            Output::Ring { container, .. } | Output::Pipe { container, .. } => container.clone(),
         };
         a.extend(["-c:a", audio_encoder(&cfg.audio_codec, &ext), "-b:a", "160k"].map(String::from));
     }
@@ -366,7 +386,10 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
             a.extend(["-reset_timestamps", "0", "-flush_packets", "1"].map(String::from));
             a.push(dir.join("seg%04d.ts").to_string_lossy().into_owned());
         }
-        Output::Pipe { .. } => {
+        Output::Pipe { offset, .. } => {
+            if *offset > 0.0 {
+                a.extend(["-output_ts_offset".into(), format!("{offset:.3}")]);
+            }
             a.extend(["-f", "mpegts", "-flush_packets", "1", "pipe:1"].map(String::from));
         }
         Output::Stream { url, format, extra } => {
@@ -381,12 +404,20 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
 /// ("medium" … "ultra"), used for JPEG; `size` scales it (keeping aspect).
 pub fn screenshot_args(target: Target, cursor: bool, size: Option<(u32, u32)>, quality: &str, out: &Path) -> Vec<String> {
     let src = match target {
-        Target::Monitor(h) => format!("hmonitor={h}"),
+        Target::Monitor(h) | Target::Duplication { monitor: h, .. } => format!("hmonitor={h}"),
         Target::Window(h) => format!("hwnd={h}"),
     };
-    let size = size.map(|(w, h)| format!(":width={}:height={}:resize_mode=scale_aspect", w & !1, h & !1)).unwrap_or_default();
-    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-y", "-filter_complex"].map(String::from).to_vec();
-    a.push(format!("gfxcapture={src}:capture_cursor={}{size},hwdownload,format=bgra", cursor as u8));
+    let mut a: Vec<String> = ["-hide_banner", "-v", "error", "-y"].map(String::from).to_vec();
+    if let Target::Duplication { adapter, output, .. } = target {
+        // No yellow frame flashing round the screen on Windows 10.
+        let scale = size.map(|(w, h)| format!(",scale=w={}:h={}:force_original_aspect_ratio=decrease", w & !1, h & !1)).unwrap_or_default();
+        a.extend(["-init_hw_device".into(), format!("d3d11va=g:{adapter}"), "-filter_hw_device".into(), "g".into(), "-filter_complex".into()]);
+        a.push(format!("ddagrab=output_idx={output}:framerate=30:draw_mouse={},hwdownload,format=bgra{scale}", cursor as u8));
+    } else {
+        let size = size.map(|(w, h)| format!(":width={}:height={}:resize_mode=scale_aspect", w & !1, h & !1)).unwrap_or_default();
+        a.push("-filter_complex".into());
+        a.push(format!("gfxcapture={src}:capture_cursor={}{size},hwdownload,format=bgra", cursor as u8));
+    }
     a.extend(["-frames:v", "1"].map(String::from));
     if out.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")) {
         let q = match quality {
@@ -593,7 +624,7 @@ mod tests {
 
     #[test]
     fn pipe_writes_ts_to_stdout_and_screenshots_download_once() {
-        let s = joined(&RecordOptions::default(), "h264_nvenc", 1, &Output::Pipe { container: "flv".into() }, &[Track { title: "A".into(), pipes: vec!["p".into()] }]);
+        let s = joined(&RecordOptions::default(), "h264_nvenc", 1, &Output::Pipe { container: "flv".into(), offset: 0.0 }, &[Track { title: "A".into(), pipes: vec!["p".into()] }]);
         assert!(s.ends_with("-f mpegts -flush_packets 1 pipe:1"), "{s}");
         assert!(s.contains("-c:a aac"), "codec follows the final container: {s}");
         let s = screenshot_args(Target::Window(42), false, None, "high", Path::new("a.jpg")).join(" ");
@@ -612,6 +643,20 @@ mod tests {
 ";
         assert_eq!(first_pts(out), Some(0.497));
         assert_eq!(first_pts(""), None);
+    }
+
+    #[test]
+    fn duplication_on_the_monitors_gpu() {
+        let t = Target::Duplication { adapter: 0, output: 1, monitor: 65537 };
+        let mut o = RecordOptions::default();
+        o.change_video_resolution = true;
+        o.video_width = 1280;
+        o.video_height = 720;
+        let s = args(&o, false, &Encoder { name: "libx264".into(), adapter: 0 }, t, &[], &Output::Pipe { container: "mp4".into(), offset: 12.5 }).join(" ");
+        assert!(s.contains("-init_hw_device d3d11va=g:0"), "the CPU encoder still needs the capture device: {s}");
+        assert!(s.contains(&format!("ddagrab=output_idx=1:framerate=60:draw_mouse=1,{VIDEO_CLOCK},hwdownload,format=bgra,scale=w=1280:h=720")), "{s}");
+        assert!(s.contains("-output_ts_offset 12.500 -f mpegts"), "{s}");
+        assert!(!s.contains("gfxcapture"), "{s}");
     }
 
     #[test]

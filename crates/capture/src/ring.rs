@@ -35,6 +35,12 @@ impl TsRing {
     }
 
     /// Feeds bytes as they arrive from ffmpeg's stdout.
+    /// A new ffmpeg feeds the buffer from here: drop the packet the old one
+    /// left half-written.
+    pub fn resync(&mut self) {
+        self.partial.clear();
+    }
+
     pub fn feed(&mut self, mut bytes: &[u8], now: Instant) {
         if !self.partial.is_empty() {
             let need = TS - self.partial.len();

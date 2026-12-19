@@ -123,12 +123,35 @@ pub fn focused_window() -> Option<isize> {
         let mut pid = 0u32;
         unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
         let shell = matches!(window_class(h.0 as isize).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
-        if pid != me && !shell && unsafe { IsWindowVisible(h) }.as_bool() {
+        if pid != me && !shell && unsafe { IsWindowVisible(h) }.as_bool() && is_app_window(h.0 as isize) {
             return Some(h.0 as isize);
         }
         h = unsafe { GetWindow(h, GW_HWNDNEXT) }.unwrap_or_default();
     }
     None
+}
+
+/// A window a person uses: not a helper that's technically visible (tool
+/// windows, ones that never take focus, cloaked, untitled or tiny ones,
+/// like Parsec's "ParsecMinFrameRate" window).
+fn is_app_window(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    use windows::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT};
+    let h = HWND(hwnd as _);
+    let ex = unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32;
+    if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0 {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    if unsafe { DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as _, 4) }.is_ok() && cloaked != 0 {
+        return false;
+    }
+    let mut r = RECT::default();
+    if unsafe { GetWindowRect(h, &mut r) }.is_err() || r.right - r.left < 200 || r.bottom - r.top < 150 {
+        return false;
+    }
+    !window_title(hwnd).trim().is_empty()
 }
 
 fn window_class(hwnd: isize) -> String {
@@ -247,4 +270,46 @@ mod tests {
         let me = process_name(std::process::id()).unwrap();
         assert!(me.ends_with(".exe"), "{me}");
     }
+}
+
+/// Windows' build number (19045 is Windows 10 22H2; 22000 and up, 11).
+pub fn windows_build() -> u32 {
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
+    let mut buf = [0u16; 32];
+    let mut len = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, windows::core::w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion"), windows::core::w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut len))
+    };
+    if ok.is_err() {
+        return 0;
+    }
+    String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]).trim().parse().unwrap_or(0)
+}
+
+/// Whether monitors are captured with Desktop Duplication: on Windows 10
+/// (Windows Graphics Capture there frames the screen in yellow and lags the
+/// mouse). `RUNITBACK_CAPTURE=duplication` or `wgc` overrides it.
+pub fn prefer_duplication() -> bool {
+    match std::env::var("RUNITBACK_CAPTURE").as_deref() {
+        Ok("duplication") => true,
+        Ok("wgc") => false,
+        _ => windows_build() < 22000,
+    }
+}
+
+/// The GPU (adapter index, as ffmpeg numbers them) and its output that
+/// drive a monitor: where Desktop Duplication must run.
+pub fn dxgi_output(monitor: isize) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for a in 0.. {
+        let adapter = unsafe { factory.EnumAdapters1(a) }.ok()?;
+        for o in 0.. {
+            let Ok(output) = (unsafe { adapter.EnumOutputs(o) }) else { break };
+            if unsafe { output.GetDesc() }.is_ok_and(|d| d.Monitor.0 as isize == monitor) {
+                return Some((a, o));
+            }
+        }
+    }
+    None
 }

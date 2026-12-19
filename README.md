@@ -136,6 +136,7 @@ In **exclusive fullscreen**, the game owns the screen and nothing outside it can
 ## How it works
 
 - **Capture**: Windows Graphics Capture through ffmpeg's `gfxcapture`, kept on the GPU from capture to encoder; on laptops with two GPUs it captures on the one that encodes.
+- **On Windows 10**, screens are captured with Desktop Duplication instead (`ddagrab`), the way most game recorders do: Windows Graphics Capture there draws a yellow frame around the screen and makes the mouse lag. When a game takes the screen in exclusive fullscreen, the capture restarts by itself and carries on in the same recording or replay. `RUNITBACK_CAPTURE=duplication` or `wgc` picks the method by hand.
 - **Instant Replay in memory**: ffmpeg streams MPEG-TS into a ring buffer cut at keyframes; saving writes out the part you asked for, without re-encoding.
 - **Audio**: WASAPI loopback, microphone and per-app capture, each fed to ffmpeg through its own pipe and timestamped on the same clock as the video.
 - **The overlay**: a transparent, always-on-top window that never steals focus from a game in exclusive fullscreen. In those games a small hook (`runitback_hook.dll`) draws an image RunItBack renders into shared memory on top of each frame the game presents.
