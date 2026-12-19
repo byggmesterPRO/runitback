@@ -110,6 +110,17 @@ pub fn probe(ffmpeg: &Path) -> Encoders {
             .collect();
         jobs.into_iter().filter_map(|j| j.join().ok().flatten()).collect()
     });
+    if found.is_empty() {
+        // Say why, for the log: usually a driver older than this ffmpeg's
+        // NVENC/AMF API, or no hardware encoder at all.
+        for enc in ["h264_nvenc", "h264_amf", "h264_qsv"] {
+            let out = quiet(ffmpeg)
+                .args(["-hide_banner", "-v", "error", "-init_hw_device", "d3d11va=g:0", "-filter_hw_device", "g", "-f", "lavfi", "-i", "color=c=black:s=256x256:r=30", "-vf", "format=bgra,hwupload", "-frames:v", "3", "-c:v", enc, "-f", "null", "-"])
+                .output();
+            let why = out.map(|o| String::from_utf8_lossy(&o.stderr).lines().filter(|l| !l.trim().is_empty()).take(3).collect::<Vec<_>>().join(" | ")).unwrap_or_default();
+            tracing::warn!("{enc} doesn't work here: {why}");
+        }
+    }
     let first = |pred: &dyn Fn(&str, bool) -> bool| found.iter().filter(|(i, _)| pred(candidates[*i].0, candidates[*i].1)).min_by_key(|(i, _)| *i).map(|(_, e)| e.clone());
     let sw = quiet(ffmpeg)
         .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=s=256x256", "-frames:v", "1", "-c:v", "libx264", "-f", "null", "-"])
@@ -272,7 +283,10 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
     } else if n.ends_with("_qsv") {
         a.extend(["-preset", "faster"].map(String::from));
     } else {
-        a.extend(["-preset", "veryfast"].map(String::from));
+        // On the CPU, next to a game: the cheapest x264 there is, frame in,
+        // frame out (no lookahead or B-frames holding frames back), split
+        // across cores by slices.
+        a.extend(["-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-x264-params", "sliced-threads=1:rc-lookahead=0:sync-lookahead=0"].map(String::from));
     }
     match quality {
         Some(q) => {

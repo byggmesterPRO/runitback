@@ -85,6 +85,8 @@ pub struct MainConfig {
     /// Keep the menu and notifications out of recordings, replays, screenshots
     /// and screen sharing (Parsec, Discord…).
     pub hide_ui_from_capture: bool,
+    /// "auto" (low-end settings when encoding on the CPU), "low" or "normal".
+    pub performance_mode: String,
 }
 
 impl Default for MainConfig {
@@ -98,6 +100,7 @@ impl Default for MainConfig {
             notification_speed: "normal".into(),
             show_hide_hotkey: Some(Hotkey::new(MOD_ALT, 0x5A)), // Alt + Z
             hide_ui_from_capture: false,
+            performance_mode: "auto".into(),
         }
     }
 }

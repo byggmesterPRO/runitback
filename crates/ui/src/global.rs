@@ -53,9 +53,19 @@ impl Overlay {
             this.ctl.shutdown();
             cx.quit();
         }));
+        let perf = self.combo(
+            ui,
+            "g-perf",
+            opts(&[("auto", "Auto (low-end PC when recording on the CPU)"), ("low", "Low-end PC (720p, 30 fps)"), ("normal", "Normal")]),
+            &c.main.performance_mode,
+            px(0.0),
+            Rc::new(|this, v, _, cx| this.edit(cx, |c| c.main.performance_mode = v)),
+            cx,
+        );
         let general = v_flex()
             .gap(gap(ui))
             .child(h_flex().gap(ui.s.s(0.02)).child(field(ui, "Notification speed:", speed)))
+            .child(h_flex().gap(ui.s.s(0.02)).child(field(ui, "Performance:", perf)))
             .child(self.checkbox(ui, "g-meta", "Exclude personal metadata from the video (such as audio track title)", c.main.exclude_metadata, |c| c.main.exclude_metadata ^= true, cx))
             .child(self.checkbox(ui, "g-tray", "Show system tray icon", c.main.show_tray_icon, |c| c.main.show_tray_icon ^= true, cx))
             .child(self.checkbox(ui, "g-capture", "Hide this menu and notifications from recordings, screenshots and screen sharing", c.main.hide_ui_from_capture, |c| c.main.hide_ui_from_capture ^= true, cx))

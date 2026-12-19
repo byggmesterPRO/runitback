@@ -268,7 +268,12 @@ impl Ctl {
             }
         })?;
         let (target, monitor) = resolve_target(&opts.record_area_option, window)?;
-        Ok(Plan { opts: opts.clone(), exclude_metadata: self.cfg.read().main.exclude_metadata, enc, target, monitor })
+        let mut opts = opts.clone();
+        let mode = self.cfg.read().main.performance_mode.clone();
+        if mode == "low" || (mode == "auto" && enc.name == "libx264") {
+            low_end(&mut opts);
+        }
+        Ok(Plan { opts, exclude_metadata: self.cfg.read().main.exclude_metadata, enc, target, monitor })
     }
 
     /// Starts ffmpeg (and its audio pumps) for a plan.
@@ -797,6 +802,19 @@ fn finish_parts(ffmpeg: &Path, parts: &[PathBuf], out: &Path, audio_codec: &str)
 
 /// The ring segments to save for the last `seconds`, oldest first: the
 /// finished ones from ffmpeg's segment list plus the one being written.
+/// "Low-end PC": at most 720p (scaled on the GPU, before the CPU sees a
+/// pixel) and 30 fps. About a fifth of the CPU of 1080p60 when encoding on
+/// the CPU.
+fn low_end(opts: &mut RecordOptions) {
+    opts.fps = opts.fps.min(30);
+    let (w, h) = if opts.change_video_resolution { (opts.video_width, opts.video_height) } else { (u32::MAX, u32::MAX) };
+    if w > 1280 || h > 720 {
+        opts.change_video_resolution = true;
+        opts.video_width = 1280;
+        opts.video_height = 720;
+    }
+}
+
 fn pick_segments(list_csv: &str, wrap: u32, seconds: u32) -> Vec<String> {
     let rows: Vec<(String, f64, f64)> = list_csv
         .lines()
@@ -884,6 +902,18 @@ mod tests {
         assert_eq!(pick_segments(list, 8, 60), ["seg0005.ts", "seg0006.ts", "seg0007.ts", "seg0000.ts", "seg0001.ts"]);
         assert_eq!(pick_segments("", 8, 30), ["seg0000.ts"]);
         assert_eq!(pick_segments("seg0007.ts,0,2\n", 8, 30), ["seg0007.ts", "seg0000.ts"]);
+    }
+
+    #[test]
+    fn low_end_caps_size_and_rate() {
+        let mut o = RecordOptions::default();
+        o.fps = 60;
+        low_end(&mut o);
+        assert_eq!((o.fps, o.change_video_resolution, o.video_width, o.video_height), (30, true, 1280, 720));
+        // Already smaller: kept.
+        let mut o = RecordOptions { fps: 24, change_video_resolution: true, video_width: 960, video_height: 540, ..RecordOptions::default() };
+        low_end(&mut o);
+        assert_eq!((o.fps, o.video_width, o.video_height), (24, 960, 540));
     }
 
     #[test]
