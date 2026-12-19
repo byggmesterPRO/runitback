@@ -243,6 +243,37 @@ pub fn cover_monitor(hwnd: isize, x: i32, y: i32, w: i32, h: i32, take_focus: bo
     });
 }
 
+/// Hides RunItBack's windows that are showing when they shouldn't be: the
+/// overlay while it's closed (seen at its default size as an empty,
+/// see-through rectangle with a border and shadow), and the tray icon's
+/// hidden helper window. What shows them is logged.
+pub fn hide_strays(overlay: isize, overlay_open: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId, IsWindowVisible};
+    let me = std::process::id();
+    let mut strays = Vec::new();
+    if overlay != 0 && !overlay_open && unsafe { IsWindowVisible(HWND(overlay as _)) }.as_bool() {
+        strays.push((overlay, "overlay"));
+    }
+    let mut after = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, after, windows::core::w!("tray_icon_app"), None) } {
+        if h.0.is_null() {
+            break;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+        if pid == me && unsafe { IsWindowVisible(h) }.as_bool() {
+            strays.push((h.0 as isize, "tray helper"));
+        }
+        after = Some(h);
+    }
+    for (h, what) in strays {
+        tracing::warn!("the {what} window was showing while hidden; hiding it again");
+        unsafe {
+            let _ = ShowWindowAsync(HWND(h as _), SW_HIDE);
+        }
+    }
+}
+
 /// Hides the UI asynchronously: a synchronous ShowWindow from inside a GPUI
 /// event (Esc, a click) re-entered GPUI with the resulting resize.
 pub fn show_window(hwnd: isize, show: bool) {

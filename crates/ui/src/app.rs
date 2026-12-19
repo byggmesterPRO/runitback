@@ -401,6 +401,8 @@ impl Overlay {
         }
         self.st = self.status.lock().clone();
         let visible = self.visible;
+        // The in-game menu is drawn inside the game: the window stays hidden.
+        crate::hide_strays(self.hwnd, visible && self.ingame.is_none());
         if let Some(t) = self.tray.as_mut() {
             t.sync(&self.st, visible);
         }
