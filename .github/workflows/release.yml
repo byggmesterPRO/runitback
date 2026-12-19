@@ -1,0 +1,87 @@
+# Builds the Windows installer from a release's tag, attests where it came
+# from, and attaches it to the release. Publish a release (tag vX.Y.Z, with
+# the version in Cargo.toml) and this does the rest; or run it by hand for a
+# tag that already has a release.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (e.g. v0.1.6)
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  # The ffmpeg build RunItBack is tested with (gyan.dev 9.0.2 full, GPL),
+  # pinned by the archive's digest and by the program's own.
+  FFMPEG_ARCHIVE: ffmpeg-9.0.2-full_build.7z
+  FFMPEG_ARCHIVE_SHA256: f0e46253c70dfe902bac915dfb4224f0cf1b7c6eeab9da2ccc9a5581f9a71b13
+  FFMPEG_EXE_SHA256: 589e50b766d251afdf181dd664d40bd94407e200b019989fd7468c7d118a28d0
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Check the tag matches the version
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG doesn't match Cargo.toml's version $version" }
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.0"
+          targets: i686-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: ffmpeg
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 9.0.2 -R GyanD/codexffmpeg -p $env:FFMPEG_ARCHIVE -D $env:RUNNER_TEMP
+          $archive = Join-Path $env:RUNNER_TEMP $env:FFMPEG_ARCHIVE
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $env:FFMPEG_ARCHIVE_SHA256) { throw 'ffmpeg archive digest mismatch' }
+          7z e $archive -o"$env:RUNNER_TEMP\ffmpeg" '*\bin\ffmpeg.exe' -r -y | Out-Null
+          $exe = "$env:RUNNER_TEMP\ffmpeg\ffmpeg.exe"
+          if ((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:FFMPEG_EXE_SHA256) { throw 'ffmpeg.exe digest mismatch' }
+          "FFMPEG=$exe" >> $env:GITHUB_ENV
+
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+
+      - name: Build the installer
+        shell: pwsh
+        run: scripts\build-installer.ps1 -FFmpeg $env:FFMPEG
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/installer/RunItBack-Setup-*.exe
+
+      - name: Attach to the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $file = Get-Item target\installer\RunItBack-Setup-*.exe
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -ne 0) { gh release create $env:TAG --title "RunItBack $($env:TAG.TrimStart('v'))" --generate-notes }
+          gh release upload $env:TAG $file.FullName --clobber
+          "SHA-256 $($file.Name): $((Get-FileHash $file -Algorithm SHA256).Hash.ToLower())" >> $env:GITHUB_STEP_SUMMARY

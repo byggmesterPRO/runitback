@@ -313,7 +313,42 @@ fn log_native_crashes() {
     unsafe { SetUnhandledExceptionFilter(Some(on_crash)) };
 }
 
+/// `--version` and `--help` print and exit, touching nothing else. A
+/// windowed program has no console of its own: print to the terminal it was
+/// started from, if any.
+fn answer_cli() -> bool {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let version = args.iter().any(|a| a == "--version" || a == "-V");
+    let help = args.iter().any(|a| a == "--help" || a == "-h" || a == "/?");
+    if !version && !help {
+        return false;
+    }
+    unsafe {
+        use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+    let name = runitback_core::APP_NAME;
+    if version {
+        println!("{name} {}", env!("CARGO_PKG_VERSION"));
+    } else {
+        let usage = [
+            "Usage: runitback [--startup]",
+            "",
+            "  --startup    start in the background (how Windows starts it), ready for its hotkeys",
+            "  --version    print the version and exit",
+            "  --help       print this and exit",
+            "",
+            "Alt+Z opens the overlay. Settings are in the overlay.",
+        ];
+        println!("{name} {}: instant replay, recording, streaming and screenshots for Windows games.\n\n{}", env!("CARGO_PKG_VERSION"), usage.join("\n"));
+    }
+    true
+}
+
 fn main() {
+    if answer_cli() {
+        return;
+    }
     if !claim_single_instance() {
         return;
     }

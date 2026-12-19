@@ -20,4 +20,4 @@ if (-not (Get-Command rustup -ErrorAction SilentlyContinue) -and -not (Test-Path
     Remove-Item -Recurse -Force $tmp
 }
 if (Test-Path $lib) { $env:RUSTFLAGS = "--sysroot=$sysroot" }
-cargo build --release -p runitback-hook --target i686-pc-windows-msvc
+cargo build --release --locked -p runitback-hook --target i686-pc-windows-msvc

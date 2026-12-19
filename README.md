@@ -163,6 +163,8 @@ cargo test --release --workspace
 | `crates/hook` | The in-game hook (Direct3D 9) |
 | `crates/ui` | The app: the overlay window, settings, tray, updates |
 
+Releases are built by GitHub Actions from the release's tag (`.github/workflows/release.yml`), with a pinned ffmpeg, and attested: `gh attestation verify RunItBack-Setup-<version>.exe -R skidium/runitback` checks an installer was built from this repository.
+
 The workspace builds GPUI on stable Rust through `.cargo/config.toml`, which turns on two library features GPUI still uses.
 
 ---

@@ -8,7 +8,7 @@ $root = Split-Path $PSScriptRoot
 Set-Location $root
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
 
-cargo build --release
+cargo build --release --locked
 if ($LASTEXITCODE) { throw 'cargo build failed' }
 & "$PSScriptRoot\build-hook32.ps1"
 if ($LASTEXITCODE) { throw '32-bit hook build failed' }
