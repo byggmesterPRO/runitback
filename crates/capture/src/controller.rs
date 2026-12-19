@@ -251,9 +251,18 @@ impl Ctl {
         if self.ffmpeg.is_none() {
             return Err(self.status.lock().fatal.clone().unwrap_or_else(|| "ffmpeg is missing".into()));
         }
-        let enc = self.enc.pick(&opts.video_codec).ok_or_else(|| {
+        // "Auto" with no hardware encoder that works (an old or unsupported
+        // GPU, a driver that's too old): encode on the CPU rather than fail.
+        let enc = self.enc.pick(&opts.video_codec).or_else(|| {
+            let sw = (opts.video_codec == "auto").then(|| self.enc.pick("h264_software")).flatten();
+            if sw.is_some() {
+                tracing::warn!("no hardware video encoder works here; encoding H264 on the CPU");
+            }
+            sw
+        });
+        let enc = enc.ok_or_else(|| {
             if opts.video_codec == "auto" {
-                "Capture failed. Neither H264, HEVC nor AV1 video codecs are supported on your system. Pick \"H264 Software Encoder\" as the video codec to use the CPU.".to_string()
+                "Capture failed. No video encoder works on this system, not even the CPU one. Reinstall RunItBack and update your graphics driver.".to_string()
             } else {
                 "Capture failed. Your system doesn't support the video codec you have chosen. Change video codec and try again.".to_string()
             }
