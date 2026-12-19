@@ -277,6 +277,16 @@ impl Ctl {
         if mode == "low" || (mode == "auto" && enc.name == "libx264") {
             low_end(&mut opts);
         }
+        // A screen's frame size is fixed now, in its shape: a game changing
+        // the resolution later is stretched to fill it, not cropped.
+        if let Target::Monitor(m) = target
+            && let Some(mon) = win::monitors().into_iter().find(|x| x.handle == m)
+        {
+            let native = (mon.width.max(2) as u32, mon.height.max(2) as u32);
+            let bound = if opts.change_video_resolution { (opts.video_width, opts.video_height) } else { native };
+            (opts.video_width, opts.video_height) = fit(native, bound);
+            opts.change_video_resolution = true;
+        }
         let target = self.duplication(target, &opts, &enc);
         Ok(Plan { opts, exclude_metadata: self.cfg.read().main.exclude_metadata, enc, target, monitor })
     }
@@ -825,8 +835,13 @@ impl Ctl {
         if hdr || !win::prefer_duplication() || self.no_duplication_until.is_some_and(|t| Instant::now() < t) {
             return target;
         }
+        // A GPU encoder takes Duplication's frames as they are: only when
+        // they're already the frame size (not scaled down, and the screen
+        // not switched to a game's resolution).
+        let native = win::monitors().into_iter().find(|x| x.handle == monitor).map(|m| ((m.width as u32) & !1, (m.height as u32) & !1));
+        let unscaled = !opts.change_video_resolution || native == Some((opts.video_width & !1, opts.video_height & !1));
         match win::dxgi_output(monitor) {
-            Some((adapter, output)) if enc.name == "libx264" || (enc.adapter == adapter && !opts.change_video_resolution) => Target::Duplication { adapter, output, monitor },
+            Some((adapter, output)) if enc.name == "libx264" || (enc.adapter == adapter && unscaled) => Target::Duplication { adapter, output, monitor },
             _ => target,
         }
     }
@@ -946,6 +961,14 @@ impl Ctl {
     }
 }
 
+/// The largest even size of `native`'s shape inside `bound`, never larger
+/// than `native`.
+fn fit(native: (u32, u32), bound: (u32, u32)) -> (u32, u32) {
+    let (nw, nh) = (native.0 as f64, native.1 as f64);
+    let s = (bound.0 as f64 / nw).min(bound.1 as f64 / nh).min(1.0);
+    (((nw * s) as u32 & !1).max(2), ((nh * s) as u32 & !1).max(2))
+}
+
 /// "Low-end PC": at most 720p (scaled on the GPU, before the CPU sees a
 /// pixel) and 30 fps. About a fifth of the CPU of 1080p60 when encoding on
 /// the CPU.
@@ -1046,6 +1069,17 @@ mod tests {
         assert_eq!(pick_segments(list, 8, 60), ["seg0005.ts", "seg0006.ts", "seg0007.ts", "seg0000.ts", "seg0001.ts"]);
         assert_eq!(pick_segments("", 8, 30), ["seg0000.ts"]);
         assert_eq!(pick_segments("seg0007.ts,0,2\n", 8, 30), ["seg0007.ts", "seg0000.ts"]);
+    }
+
+    #[test]
+    fn frames_keep_the_screens_shape() {
+        assert_eq!(fit((1920, 1080), (1920, 1080)), (1920, 1080));
+        assert_eq!(fit((1920, 1080), (1280, 720)), (1280, 720));
+        assert_eq!(fit((1920, 1200), (1280, 720)), (1152, 720), "16:10 inside a 720p cap");
+        assert_eq!(fit((2560, 1080), (1280, 720)), (1280, 540));
+        assert_eq!(fit((1280, 720), (1920, 1080)), (1280, 720), "never scaled up");
+        assert_eq!(fit((1366, 768), (1366, 768)), (1366, 768));
+        assert_eq!(fit((1367, 769), (4000, 4000)), (1366, 768), "even");
     }
 
     #[test]

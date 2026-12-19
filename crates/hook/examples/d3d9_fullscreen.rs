@@ -1,8 +1,9 @@
 //! A stand-in exclusive-fullscreen Direct3D 9 game, for testing the hook:
 //! fills the screen with slowly changing blue and writes how many keys and
 //! clicks reached it to `d3d9_fullscreen.txt` when it exits (after the
-//! seconds given, default 30).
-//! `cargo run --release -p runitback-hook --example d3d9_fullscreen --target i686-pc-windows-msvc -- 30`
+//! seconds given, default 30), at the screen's resolution or the one given
+//! (which switches the display mode, as older games do).
+//! `cargo run --release -p runitback-hook --example d3d9_fullscreen --target i686-pc-windows-msvc -- 30 [1280 960]`
 
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -28,7 +29,8 @@ fn main() -> windows::core::Result<()> {
         let inst = GetModuleHandleW(None)?;
         let class = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: inst.into(), lpszClassName: w!("D3D9Fullscreen"), ..Default::default() };
         RegisterClassW(&class);
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let arg = |i: usize| std::env::args().nth(i).and_then(|a| a.parse::<i32>().ok());
+        let (sw, sh) = (arg(2).unwrap_or(GetSystemMetrics(SM_CXSCREEN)), arg(3).unwrap_or(GetSystemMetrics(SM_CYSCREEN)));
         let wnd = CreateWindowExW(Default::default(), w!("D3D9Fullscreen"), w!("D3D9 fullscreen test"), WS_POPUP | WS_VISIBLE, 0, 0, sw, sh, None, None, Some(inst.into()), None)?;
         let d3d = Direct3DCreate9(D3D_SDK_VERSION).unwrap();
         let mut pp = D3DPRESENT_PARAMETERS {

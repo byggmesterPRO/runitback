@@ -16,6 +16,7 @@ use parking_lot::Mutex;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
 
 /// Seconds per replay-buffer segment (and the forced keyframe interval).
 pub const SEGMENT_SECONDS: u32 = 2;
@@ -248,7 +249,13 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
         Target::Window(h) => format!("hwnd={h}"),
     };
     let size = if cfg.change_video_resolution {
-        format!(":width={}:height={}:resize_mode=scale_aspect", cfg.video_width & !1, cfg.video_height & !1)
+        // A whole screen is stretched to fill the frame when a game changes
+        // its resolution (a 4:3 game on a 16:9 screen), as the monitor shows
+        // it; the frame is fitted to the screen's shape when capture starts
+        // (see the controller), so until then nothing's stretched. A window
+        // keeps its shape.
+        let mode = if matches!(target, Target::Window(_)) { "scale_aspect" } else { "scale" };
+        format!(":width={}:height={}:resize_mode={mode}", cfg.video_width & !1, cfg.video_height & !1)
     } else {
         ":width=-2:height=-2".into() // round odd window sizes down to even
     };
@@ -259,7 +266,7 @@ pub fn args(cfg: &RecordOptions, exclude_metadata: bool, enc: &Encoder, target: 
         // scale: the CPU encoder's frames are scaled on their way to it.
         Target::Duplication { output, .. } => {
             let scale = if cfg.change_video_resolution && !hw {
-                format!(",scale=w={}:h={}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear", cfg.video_width & !1, cfg.video_height & !1)
+                format!(",scale=w={}:h={}:flags=fast_bilinear", cfg.video_width & !1, cfg.video_height & !1)
             } else {
                 String::new()
             };
@@ -441,19 +448,47 @@ pub struct Process {
     pub started: Instant,
 }
 
+/// Puts a child process in a job that Windows closes when RunItBack ends,
+/// however it ends (a crash, Task Manager): an ffmpeg left behind would
+/// record on forever, filling the disk.
+fn end_with_us(child: &std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+    static JOB: std::sync::OnceLock<Option<isize>> = std::sync::OnceLock::new();
+    let job = JOB.get_or_init(|| unsafe {
+        let job = CreateJobObjectW(None, None).ok()?;
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as _, size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32).ok()?;
+        // The handle stays open for the life of RunItBack, by design.
+        Some(job.0 as isize)
+    });
+    if let Some(job) = job
+        && let Err(e) = unsafe { AssignProcessToJobObject(windows::Win32::Foundation::HANDLE(*job as _), windows::Win32::Foundation::HANDLE(child.as_raw_handle() as _)) }
+    {
+        tracing::warn!("ffmpeg won't be stopped if RunItBack crashes: {e}");
+    }
+}
+
 impl Process {
     /// `stdout`, if given, gets ffmpeg's stdout on a thread of its own.
     pub fn spawn(ffmpeg: &Path, args: &[String], cwd: Option<&Path>, stdout: Option<Box<dyn FnOnce(std::process::ChildStdout) + Send>>) -> anyhow::Result<Self> {
         tracing::info!("ffmpeg {}", args.join(" "));
         let mut cmd = Command::new(ffmpeg);
-        // Above-normal priority: the game shouldn't starve the encoder of CPU
-        // time for the little work (muxing, audio) it still does on the CPU.
-        cmd.args(args).creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
+        // A GPU encoder: above-normal priority, so the game doesn't starve
+        // the little CPU work left (muxing, audio). Encoding on the CPU is
+        // most of a core or more: at normal priority, beside the game, or the
+        // game (and its mouse) would wait for x264.
+        let priority = if args.iter().any(|a| a == "libx264") { NORMAL_PRIORITY_CLASS } else { ABOVE_NORMAL_PRIORITY_CLASS };
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW | priority);
         cmd.stdin(Stdio::piped()).stdout(if stdout.is_some() { Stdio::piped() } else { Stdio::null() }).stderr(Stdio::piped());
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
         let mut child = cmd.spawn().context("could not start ffmpeg")?;
+        end_with_us(&child);
         let stdin = child.stdin.take();
         if let (Some(f), Some(out)) = (stdout, child.stdout.take()) {
             std::thread::Builder::new().name("ffmpeg-stdout".into()).spawn(move || f(out))?;
@@ -654,9 +689,14 @@ mod tests {
         o.video_height = 720;
         let s = args(&o, false, &Encoder { name: "libx264".into(), adapter: 0 }, t, &[], &Output::Pipe { container: "mp4".into(), offset: 12.5 }).join(" ");
         assert!(s.contains("-init_hw_device d3d11va=g:0"), "the CPU encoder still needs the capture device: {s}");
-        assert!(s.contains(&format!("ddagrab=output_idx=1:framerate=60:draw_mouse=1,{VIDEO_CLOCK},hwdownload,format=bgra,scale=w=1280:h=720")), "{s}");
+        assert!(s.contains(&format!("ddagrab=output_idx=1:framerate=60:draw_mouse=1,{VIDEO_CLOCK},hwdownload,format=bgra,scale=w=1280:h=720:flags=fast_bilinear[v]")), "{s}");
         assert!(s.contains("-output_ts_offset 12.500 -f mpegts"), "{s}");
         assert!(!s.contains("gfxcapture"), "{s}");
+        // Windows Graphics Capture stretches a screen, keeps a window's shape.
+        let s = args(&o, false, &Encoder { name: "h264_nvenc".into(), adapter: 0 }, Target::Monitor(1), &[], &Output::File { path: "a.mkv".into(), container: "mkv".into() }).join(" ");
+        assert!(s.contains("width=1280:height=720:resize_mode=scale,"), "{s}");
+        let s = args(&o, false, &Encoder { name: "h264_nvenc".into(), adapter: 0 }, Target::Window(1), &[], &Output::File { path: "a.mkv".into(), container: "mkv".into() }).join(" ");
+        assert!(s.contains("resize_mode=scale_aspect"), "{s}");
     }
 
     #[test]
