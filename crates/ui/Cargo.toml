@@ -1,0 +1,30 @@
+[package]
+name = "runitback"
+description = "RunItBack: GPU screen recorder and instant replay for Windows (a port of gpu-screen-recorder-gtk)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "runitback"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+anyhow.workspace = true
+futures = "0.3"
+runitback-capture = { path = "../capture" }
+runitback-core = { path = "../core" }
+runitback-overlay = { path = "../overlay" }
+gpui-kit = "0.13.0"
+image = { version = "0.25", default-features = false, features = ["png"] }
+parking_lot.workspace = true
+raw-window-handle = "0.6"
+tracing.workspace = true
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.28.0"
+windows.workspace = true
+
+[build-dependencies]
+embed-resource = "3"

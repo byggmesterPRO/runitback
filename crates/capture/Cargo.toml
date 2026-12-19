@@ -1,0 +1,21 @@
+[package]
+name = "runitback-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "runitback_capture"
+
+[dependencies]
+anyhow.workspace = true
+runitback-core = { path = "../core" }
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+wasapi = "0.28"
+windows.workspace = true
+
+[dev-dependencies]
+runitback-overlay = { path = "../overlay" }
+tracing-subscriber = "0.3"

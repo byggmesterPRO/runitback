@@ -1,0 +1,19 @@
+[package]
+name = "runitback-overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "runitback_overlay"
+
+[dependencies]
+runitback-core = { path = "../core" }
+crossbeam-channel.workspace = true
+# Same version gpui pulls in: draws the in-game menu and its icons.
+resvg = { version = "0.49", default-features = false }
+tracing.workspace = true
+windows.workspace = true
+
+[dev-dependencies]
+png = "0.18"

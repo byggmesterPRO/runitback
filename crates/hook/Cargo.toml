@@ -1,0 +1,16 @@
+[package]
+name = "runitback-hook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# Injected into a game (see crates/ui/src/ingame.rs) to draw RunItBack's
+# menu and notifications inside its frames. Built for both x64 and x86
+# (32-bit games): see the README.
+[lib]
+name = "runitback_hook"
+crate-type = ["cdylib"]
+
+[dependencies]
+retour = "=0.4.0-alpha.4"
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D9", "Win32_Devices_HumanInterfaceDevice", "Win32_System_SystemServices"] }
