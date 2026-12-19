@@ -73,7 +73,7 @@ It brings the interface of [gpu-screen-recorder-ui](https://git.dec05eba.com/gpu
 #### The app
 - **Files named after the game**, in a folder per game if you want.
 - **Starts with Windows** in the background, ready for its hotkeys.
-- **Updates itself** when it starts, and tells you when you open the overlay if a newer version came out while it was running.
+- **Updates itself** when it starts, and tells you when you open the overlay if a newer version came out while it was running. Every update is checked before it runs; turn automatic installs off in Settings to install each one yourself.
 - **Every hotkey can be changed**, and each one can be turned off.
 
     </td>
@@ -140,7 +140,7 @@ In **exclusive fullscreen**, the game owns the screen and nothing outside it can
 - **Instant Replay in memory**: ffmpeg streams MPEG-TS into a ring buffer cut at keyframes; saving writes out the part you asked for, without re-encoding.
 - **Audio**: WASAPI loopback, microphone and per-app capture, each fed to ffmpeg through its own pipe and timestamped on the same clock as the video.
 - **The overlay**: a transparent, always-on-top window that never steals focus from a game in exclusive fullscreen. In those games a small hook (`runitback_hook.dll`) draws an image RunItBack renders into shared memory on top of each frame the game presents.
-- **Updates**: the latest GitHub release is checked when RunItBack starts and every few hours while it runs; a newer installer is downloaded and run silently, and RunItBack starts again.
+- **Updates**: the latest GitHub release is checked when RunItBack starts and every few hours while it runs. A newer installer is downloaded and checked before anything runs: its SHA-256 must match the digest GitHub recorded for the release file, and GitHub must hold a build attestation for it from this repository's release workflow, so a file uploaded by hand is never installed. Then it runs silently and RunItBack starts again, or, with **Install updates automatically** off in Settings, the overlay tells you and Settings has the button.
 
 ---
 

@@ -101,7 +101,15 @@ impl Overlay {
         hotkeys = hotkeys.child(h_flex().gap(gap(ui)).child(clear).child(reset)).child(label(ui, "Press ESC to go back to the previous page/close the UI."));
 
         let vendor = self.st.encoders.as_ref().and_then(|e| e.pick("auto")).map(|e| e.vendor()).unwrap_or("Unknown");
-        let info = v_flex().gap(gap(ui)).child(label(ui, format!("{} version: {}", runitback_core::APP_NAME, env!("CARGO_PKG_VERSION")))).child(label(ui, format!("GPU vendor: {vendor}")));
+        let mut info = v_flex()
+            .gap(gap(ui))
+            .child(label(ui, format!("{} version: {}", runitback_core::APP_NAME, env!("CARGO_PKG_VERSION"))))
+            .child(label(ui, format!("GPU vendor: {vendor}")))
+            .child(self.checkbox(ui, "g-autoupdate", "Install updates automatically when RunItBack starts (each update is checked against GitHub's record of the release first)", c.main.auto_update, |c| c.main.auto_update ^= true, cx));
+        if let Some(v) = crate::update::pending() {
+            let install = widgets::button(ui, "g-update", format!("Install update {v}"), ui.c.widget_bg).on_click(cx.listener(|this, _, _, _| crate::update::install_now(this.ctl.clone(), this.status.clone())));
+            info = info.child(h_flex().child(install));
+        }
 
         let body = v_flex()
             .w_full()

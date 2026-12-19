@@ -147,7 +147,7 @@ pub type Apply = Rc<dyn Fn(&mut Config, &str)>;
 
 pub struct Overlay {
     pub cfg: Arc<RwLock<Config>>,
-    status: Arc<Mutex<Status>>,
+    pub(crate) status: Arc<Mutex<Status>>,
     pub st: Status,
     pub ctl: Controller,
     hotkeys: Arc<Hotkeys>,
@@ -243,7 +243,7 @@ impl Overlay {
     /// and keyboard from it, except over exclusive fullscreen (which a
     /// focus change minimizes).
     pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        crate::update::announce();
+        crate::update::announce(self.cfg.read().main.auto_update);
         // Over an exclusive-fullscreen game a window would minimize it:
         // draw the menu inside the game instead, when allowed.
         if let Some(pid) = crate::ingame::target()

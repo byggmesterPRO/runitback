@@ -373,8 +373,8 @@ fn main() {
         }
     });
     let ctl = Controller::spawn(cfg.clone(), status.clone(), notify);
-    update::start(ctl.clone(), !show);
-    let (update_ctl, update_status) = (ctl.clone(), status.clone());
+    update::start(ctl.clone(), cfg.clone(), !show);
+    let (update_ctl, update_status, update_cfg) = (ctl.clone(), status.clone(), cfg.clone());
     // Show/hide goes to the UI at once; everything else straight to capture.
     let (ui_tx, mut ui_rx) = futures::channel::mpsc::unbounded::<UiMsg>();
     listen_for_relaunch(ui_tx.clone());
@@ -421,7 +421,7 @@ fn main() {
                         let r = weak.update_in(cx, |this, window, cx| match m {
                             // Opened again: a waiting update installs now.
                             UiMsg::Show => {
-                                if !update::install_pending(&update_ctl, &update_status) {
+                                if !update::install_pending(&update_ctl, &update_status, &update_cfg) {
                                     this.show(window, cx)
                                 }
                             }

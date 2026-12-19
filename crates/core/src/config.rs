@@ -87,6 +87,9 @@ pub struct MainConfig {
     pub hide_ui_from_capture: bool,
     /// "auto" (low-end settings when encoding on the CPU), "low" or "normal".
     pub performance_mode: String,
+    /// Install a newer release (checked first) when RunItBack starts,
+    /// without asking. Off: the menu says one is ready, Settings installs it.
+    pub auto_update: bool,
 }
 
 impl Default for MainConfig {
@@ -101,6 +104,7 @@ impl Default for MainConfig {
             show_hide_hotkey: Some(Hotkey::new(MOD_ALT, 0x5A)), // Alt + Z
             hide_ui_from_capture: false,
             performance_mode: "auto".into(),
+            auto_update: true,
         }
     }
 }
